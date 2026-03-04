@@ -1,0 +1,69 @@
+{
+  "name": "lsp-sourcegraph-client",
+  "displayName": "lsp-sourcegraph-client",
+  "description": "LSP client that talks to Sourcegraph",
+  "version": "0.0.1",
+  "engines": {
+    "vscode": "^1.109.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "activationEvents": [],
+  "main": "./out/extension.js",
+  "contributes": {
+    "commands": [
+      {
+        "command": "lsp-sourcegraph-client.helloWorld",
+        "title": "Hello World"
+      },
+      {
+      "command": "sourcegraph.selectRepo",
+      "title": "Sourcegraph: Select Repository"
+    },
+    {
+      "command": "sourcegraph.selectBranch",
+      "title": "Sourcegraph: Select Branch"
+    },
+    {
+      "command": "sourcegraph.selectCommit",
+      "title": "Sourcegraph: Select Commit"
+    }
+    ],
+    "configuration": {
+      "title": "Sourcegraph LSP",
+      "properties": {
+        "sourcegraph.url": {
+          "type": "string",
+          "default": "http://localhost",
+          "description": "Sourcegraph instance URL"
+        },
+        "sourcegraph.token": {
+          "type": "string",
+          "default": "sgp_local_0fdee39ac591f0ded5a288c6deee1d88fd8b4edb",
+          "description": "Sourcegraph access token"
+        }
+      }
+    }
+  },
+  "scripts": {
+    "vscode:prepublish": "npm run compile",
+    "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./",
+    "pretest": "npm run compile && npm run lint",
+    "lint": "eslint src",
+    "test": "vscode-test"
+  },
+  "devDependencies": {
+    "@types/vscode": "^1.109.0",
+    "@types/mocha": "^10.0.10",
+    "@types/node": "22.x",
+    "typescript-eslint": "^8.56.1",
+    "eslint": "^9.39.3",
+    "typescript": "^5.9.3",
+    "@vscode/test-cli": "^0.0.12",
+    "@vscode/test-electron": "^2.5.2"
+  }
+}
+
+
