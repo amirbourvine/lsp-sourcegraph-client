@@ -2,28 +2,38 @@ import os
 import sys
 import json
 import requests
+import re
+from urllib.parse import urlparse
 from typing import Optional, Dict, Any, List
 from pygls.server import LanguageServer
-from lsprotocol.types import TEXT_DOCUMENT_DEFINITION, DefinitionParams, Location, Range, Position
-import re
+from lsprotocol.types import (
+    TEXT_DOCUMENT_DEFINITION,
+    INITIALIZE,
+    InitializeParams,
+    DefinitionParams,
+    Location,
+    Range,
+    Position,
+)
+
+from urllib.parse import unquote
+from urllib.request import url2pathname
+import pathlib
+
 
 # ----------------------------------------------------------------------
-# Configuration from environment variables
-HARDCODED_IS_INDEX = False
-
-SOURCEGRAPH_URL = os.getenv("SOURCEGRAPH_URL", "http://localhost")
-SOURCEGRAPH_TOKEN = os.getenv("SOURCEGRAPH_TOKEN", "sgp_local_0fdee39ac591f0ded5a288c6deee1d88fd8b4edb")
-
-if not SOURCEGRAPH_TOKEN:
-    print("ERROR: SOURCEGRAPH_TOKEN environment variable not set", file=sys.stderr)
-    sys.exit(1)
-
+# Global configuration (can be updated via initialization)
+SOURCEGRAPH_URL = None
+SOURCEGRAPH_TOKEN = None
 # ----------------------------------------------------------------------
 server = LanguageServer("sourcegraph-lsp", "v0.1")
 
 # ----------------------------------------------------------------------
-# Generic GraphQL caller
+# Generic GraphQL caller (uses global SOURCEGRAPH_URL and TOKEN)
 def graphql_request(query: str, variables: dict) -> Optional[dict]:
+    if not SOURCEGRAPH_TOKEN:
+        print("ERROR: SOURCEGRAPH_TOKEN not set", file=sys.stderr)
+        return None
     headers = {
         "Authorization": f"token {SOURCEGRAPH_TOKEN}",
         "Content-Type": "application/json",
@@ -40,6 +50,97 @@ def graphql_request(query: str, variables: dict) -> Optional[dict]:
     except Exception as e:
         print(f"GraphQL request failed: {e}", file=sys.stderr)
         return None
+
+# ----------------------------------------------------------------------
+def uri_to_path(uri: str) -> Optional[str]:
+    """Convert a file:// URI to a local filesystem path."""
+    if not uri.startswith('file://'):
+        return None
+    # Remove scheme and decode percent-encoded characters
+    path_part = uri[7:]  # skip 'file://'
+    decoded = unquote(path_part)
+    # url2pathname handles Windows drive letters correctly (e.g., /c:/... -> C:\...)
+    return url2pathname(decoded)
+
+def uri_to_relative_path(uri: str, workspace_root: str) -> Optional[str]:
+    """Convert file URI to a path relative to workspace root, using forward slashes."""
+    full_path = uri_to_path(uri)
+    if not full_path or not workspace_root:
+        return None
+    # Normalize for case-insensitive comparison on Windows
+    full_norm = os.path.normcase(os.path.normpath(full_path))
+    root_norm = os.path.normcase(os.path.normpath(workspace_root))
+    if full_norm.startswith(root_norm):
+        rel = os.path.relpath(full_norm, root_norm)
+        # Sourcegraph expects POSIX paths (forward slashes)
+        return rel.replace('\\', '/')
+    else:
+        return None
+    
+# ----------------------------------------------------------------------
+# Helper: extract symbol under cursor from file
+def get_symbol_at_position(uri: str, line: int, character: int) -> Optional[str]:
+    path = uri_to_path(uri)
+    if not path:
+        return None
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            lines = f.readlines()
+    except Exception as e:
+        print(f"Error reading file {path}: {e}", file=sys.stderr)
+        return None
+
+    if line >= len(lines):
+        return None
+    line_text = lines[line]
+    if character >= len(line_text):
+        return None
+
+    # Find the identifier at the given character
+    # Look backwards to find start of identifier
+    start = character
+    while start > 0 and (line_text[start-1].isalnum() or line_text[start-1] == '_'):
+        start -= 1
+    # Look forwards to find end
+    end = character
+    while end < len(line_text) and (line_text[end].isalnum() or line_text[end] == '_'):
+        end += 1
+    if start == end:
+        return None
+    return line_text[start:end]
+
+# ----------------------------------------------------------------------
+# Initialization handler – store client options
+@server.feature(INITIALIZE)
+def initialize(ls: LanguageServer, params: InitializeParams):
+    global SOURCEGRAPH_URL, SOURCEGRAPH_TOKEN
+
+    options = params.initialization_options
+    if options:
+        # Store on server instance for later use
+        ls.repo = options.get("repo")
+        ls.branch = options.get("branch")          # may be None if commit hash used
+        ls.commit = options.get("commit")          # this is the actual commit hash or branch name
+        ls.workspace_root = options.get("workspaceRoot")
+        # Update global connection settings if provided
+        if options.get("sourcegraphUrl"):
+            SOURCEGRAPH_URL = options["sourcegraphUrl"]
+        if options.get("sourcegraphToken"):
+            SOURCEGRAPH_TOKEN = options["sourcegraphToken"]
+    else:
+        ls.repo = None
+        ls.commit = None
+        ls.workspace_root = None
+
+    # Fallback to environment variables if still missing
+    if not SOURCEGRAPH_TOKEN:
+        print("ERROR: Missing sourcegraph token. Definition requests may fail.", file=sys.stderr)
+    if not SOURCEGRAPH_URL:
+        print("ERROR: Missing sourcegraph URL. Definition requests may fail.", file=sys.stderr)
+
+    print(f"Initialized with repo={ls.repo}, commit={ls.commit}, workspace={ls.workspace_root}", file=sys.stderr)
+    if not ls.repo or not ls.commit or not ls.workspace_root:
+        print("WARNING: Missing repo, commit, or workspace root. Definition requests may fail.", file=sys.stderr)
 
 # ----------------------------------------------------------------------
 # Helper to parse a node into an occurrence dict (for LSIF nodes)
@@ -103,9 +204,8 @@ query GetDefinitionAndReferencesViaLSIF(
 }
 """
 
-def run_precise_query(repo, commit, path, line, character) -> dict:
-    """Execute the precise LSIF query with hardcoded parameters and print parsed result."""
-    
+def run_precise_query(repo: str, commit: str, path: str, line: int, character: int) -> Dict[str, Any]:
+    """Execute the precise LSIF query with given parameters and return parsed result."""
     variables = {
         "repo": repo,
         "commit": commit,
@@ -113,25 +213,22 @@ def run_precise_query(repo, commit, path, line, character) -> dict:
         "line": line,
         "character": character
     }
-    print("\n--- Running precise LSIF query (definitions + references) ---", file=sys.stderr)
+    print("\n--- Running precise LSIF query ---", file=sys.stderr)
     print(f"Variables: {json.dumps(variables, indent=2)}", file=sys.stderr)
     data = graphql_request(PRECISE_QUERY, variables)
     if not data:
         print("No response or error", file=sys.stderr)
-        return
+        return {}
 
-    # Parse the response into the desired structure
     try:
         lsif_data = data["data"]["repository"]["commit"]["blob"]["lsif"]
-        # Definitions
-        if lsif_data == None:
-            print("Did not receive any lsif data...", file=sys.stderr)
+        if lsif_data is None:
+            print("No lsif data returned", file=sys.stderr)
             return {}
 
         def_nodes = lsif_data.get("definitions", {}).get("nodes", [])
         definition = parse_occurrence(def_nodes[0]) if def_nodes else None
 
-        # References
         ref_nodes = lsif_data.get("references", {}).get("nodes", [])
         references = [parse_occurrence(node) for node in ref_nodes]
 
@@ -141,17 +238,13 @@ def run_precise_query(repo, commit, path, line, character) -> dict:
         }
         print("Parsed result (precise):", file=sys.stderr)
         print(json.dumps(result, indent=2), file=sys.stderr)
-
         return result
-    
     except (KeyError, IndexError, TypeError) as e:
         print(f"Error parsing precise query response: {e}", file=sys.stderr)
-        print("Raw response:", json.dumps(data, indent=2), file=sys.stderr)
-
         return {}
 
 # ----------------------------------------------------------------------
-# Combined symbol search query: definitions + references with repo filter
+# Combined symbol search query (with variables for dynamic queries)
 SYMBOL_SEARCH_QUERY = """
 query SymbolSearch($defQuery: String!, $refQuery: String!) {
   definition: search(query: $defQuery, version: V2) {
@@ -201,7 +294,6 @@ query SymbolSearch($defQuery: String!, $refQuery: String!) {
 """
 
 def parse_symbol_occurrence(symbol: Dict[str, Any]) -> Dict[str, Any]:
-    """Parse a symbol from the definition part into an occurrence dict."""
     location = symbol["location"]
     resource = location["resource"]
     repo_name = resource["repository"]["name"]
@@ -215,14 +307,10 @@ def parse_symbol_occurrence(symbol: Dict[str, Any]) -> Dict[str, Any]:
         "end": {"line": end["line"], "character": end["character"]}
     }
 
-def parse_line_match_occurrence(file_match: Dict[str, Any], line_match: Dict[str, Any]) -> Dict[str, Any]:
-    """Parse a lineMatch into an occurrence dict."""
+def parse_line_match_occurrence(file_match: Dict[str, Any], line_match: Dict[str, Any]) -> List[Dict[str, Any]]:
     repo_name = file_match["file"]["repository"]["name"]
     file_path = file_match["file"]["path"]
     line = line_match["lineNumber"]
-    # Take the first offset+length pair; there could be multiple matches on same line, but we'll handle each separately.
-    # For now, we assume each lineMatch corresponds to one occurrence, but actually lineMatches can have multiple offsetAndLengths per line.
-    # We'll create one occurrence per (line, offset) pair.
     occurrences = []
     for offset, length in line_match.get("offsetAndLengths", []):
         occurrences.append({
@@ -231,23 +319,19 @@ def parse_line_match_occurrence(file_match: Dict[str, Any], line_match: Dict[str
             "start": {"line": line, "character": offset},
             "end": {"line": line, "character": offset + length}
         })
-    return occurrences  # return list, but we'll flatten later
+    return occurrences
 
 def parse_symbol_search_response(data: Dict[str, Any]) -> Dict[str, Any]:
-    """Parse the symbol search response into definition and references (deduplicated)."""
     result = {"definition": None, "references": []}
     try:
-        # Parse definition
         def_results = data.get("data", {}).get("definition", {}).get("results", {}).get("results", [])
         definition = None
         if def_results:
-            # Take the first FileMatch and its first symbol
             first_file = def_results[0]
             symbols = first_file.get("symbols", [])
             if symbols:
                 definition = parse_symbol_occurrence(symbols[0])
 
-        # Parse references
         ref_results = data.get("data", {}).get("references", {}).get("results", {}).get("results", [])
         references = []
         for file_match in ref_results:
@@ -256,241 +340,95 @@ def parse_symbol_search_response(data: Dict[str, Any]) -> Dict[str, Any]:
                 occurrences = parse_line_match_occurrence(file_match, lm)
                 references.extend(occurrences)
 
-        # Deduplicate: remove any reference that matches the definition (same repo, file, line, start character)
         if definition:
             def_key = (definition["repo"], definition["file_path"], definition["start"]["line"], definition["start"]["character"])
             references = [ref for ref in references if (ref["repo"], ref["file_path"], ref["start"]["line"], ref["start"]["character"]) != def_key]
 
         result["definition"] = definition
         result["references"] = references
-
     except (KeyError, IndexError, TypeError) as e:
         print(f"Error parsing symbol search response: {e}", file=sys.stderr)
-        # If parsing fails, return empty but still print raw later
-        return {}
-    
     return result
 
 def build_symbol_search_queries(repo: str, commit: str, symbol: str):
-    repo_escaped = re.escape(repo)          # e.g., "github\\.com/amirbourvine/drawing_probability"
-    symbol_escaped = re.escape(symbol)      # e.g., "create_graph"
-    
+    repo_escaped = re.escape(repo)
+    symbol_escaped = re.escape(symbol)
     def_query = f"repo:^{repo_escaped}$@{commit} ^{symbol_escaped}$ type:symbol patternType:regexp"
     ref_query = f"repo:^{repo_escaped}$@{commit} \\b{symbol_escaped}\\b type:file patternType:regexp"
-    
     return def_query, ref_query
 
-def run_symbol_search_query(repo, commit, symbol) -> dict:
-    """Execute the symbol search query with hardcoded parameters and print parsed result."""
-    print("\n--- Running symbol search query (definitions + references, repo filtered) ---", file=sys.stderr)
-
-    def_query, ref_query = build_symbol_search_queries(repo, commit, symbol)
-    
-    print(f"{def_query=}", file=sys.stderr)
-    print(f"{ref_query=}", file=sys.stderr)
-
-    variables = {"defQuery": def_query, "refQuery": ref_query}
+def run_symbol_search_query(repo: str, commit: str, symbol: str) -> Dict[str, Any]:
+    print("\n--- Running symbol search query ---", file=sys.stderr)
+    def_q, ref_q = build_symbol_search_queries(repo, commit, symbol)
+    variables = {"defQuery": def_q, "refQuery": ref_q}
     data = graphql_request(SYMBOL_SEARCH_QUERY, variables)
     if not data:
-        print("No response or error", file=sys.stderr)
         return {}
-
     parsed = parse_symbol_search_response(data)
     print("Parsed result (symbol search):", file=sys.stderr)
     print(json.dumps(parsed, indent=2), file=sys.stderr)
-
     return parsed
 
 # ----------------------------------------------------------------------
-
-def extractInfoFromLSPReq(params: DefinitionParams):
-    repo = "github.com/amirbourvine/sdmrl_project" if HARDCODED_IS_INDEX else "github.com/amirbourvine/drawing_probability"
-    commit = "main"
-    path = "eval_model.py" if HARDCODED_IS_INDEX else "sampling_script.py"
-    line = 0 if HARDCODED_IS_INDEX else 140
-    character = 4 if HARDCODED_IS_INDEX else 14
-    symbol = "eval" if HARDCODED_IS_INDEX else "create_graph"
-
-    return repo, commit, path, line, character, symbol
-
 @server.feature(TEXT_DOCUMENT_DEFINITION)
 def goto_definition(ls: LanguageServer, params: DefinitionParams):
     print("\n=== Received definition request ===", file=sys.stderr)
-    # Print the incoming parameters for debugging
     print(f"URI: {params.text_document.uri}", file=sys.stderr)
     print(f"Position: line={params.position.line}, char={params.position.character}", file=sys.stderr)
 
-    repo, commit, path, line, character, symbol = extractInfoFromLSPReq(params)
+    # Retrieve stored configuration from server instance
+    repo = getattr(ls, 'repo', None)
+    commit = getattr(ls, 'commit', None)
+    workspace_root = getattr(ls, 'workspace_root', None)
 
-    print("\n=== Running Precise Index Query ===", file=sys.stderr)
-    result = run_precise_query(repo, commit, path, line, character)
+    if not repo or not commit or not workspace_root:
+        print("Missing configuration (repo/commit/workspace). Please select them first.", file=sys.stderr)
+        return None
 
-    if result=={}:
-        print("\n=== Running Text Search Query ===", file=sys.stderr)
+    # print repo, commit, workspace for debugging
+    print(f"Using configuration: repo={repo}, commit={commit}, workspace_root={workspace_root}", file=sys.stderr)
+
+    # Get relative file path within workspace
+    rel_path = uri_to_relative_path(params.text_document.uri, workspace_root)
+    if not rel_path:
+        print("File is outside workspace or URI conversion failed", file=sys.stderr)
+        return None
+
+    # Extract symbol name from file
+    symbol = get_symbol_at_position(params.text_document.uri, params.position.line, params.position.character)
+    if not symbol:
+        print("Could not extract symbol at cursor", file=sys.stderr)
+        return None
+
+    # Try precise index first
+    result = run_precise_query(repo, commit, rel_path, params.position.line, params.position.character)
+    if not result.get("definition"):
+        # Fallback to symbol search
         result = run_symbol_search_query(repo, commit, symbol)
 
-    print("\n=== Final Result ===\n", file=sys.stderr)
-    print(json.dumps(result, indent=2), file=sys.stderr)
-    print("\n", file=sys.stderr)
+    definition = result.get("definition")
+    if not definition:
+        print("No definition found", file=sys.stderr)
+        return None
 
-    # Return a dummy location (the same file at line 2, character 0)
-    print("Returning dummy location\n", file=sys.stderr)
-    return Location(
-        uri=params.text_document.uri,
-        range=Range(start=Position(line=1, character=0), end=Position(line=1, character=0))
+    # Build target URI from workspace root and returned file path
+    rel_path = definition["file_path"].rstrip('/\\')
+    target_file = os.path.join(workspace_root, rel_path)
+    # Remove any trailing slashes just in case
+    target_file = target_file.rstrip('/\\')
+    target_uri = pathlib.Path(target_file).as_uri()
+
+    loc = Location(
+        uri=target_uri,
+        range=Range(
+            start=Position(line=definition["start"]["line"], character=definition["start"]["character"]),
+            end=Position(line=definition["end"]["line"], character=definition["end"]["character"])
+        )
     )
+    print(f"Returning this location {loc}", file=sys.stderr)
+    return loc
 
 # ----------------------------------------------------------------------
-def get_all_repos() -> List[str]:
-    """
-    Fetch all repository names from Sourcegraph, handling pagination.
-    Returns a list of repository name strings.
-    """
-    all_repos = []
-    has_next_page = True
-    end_cursor = None
-
-    while has_next_page:
-        query = """
-        query GetRepos($first: Int!, $after: String) {
-          repositories(first: $first, after: $after) {
-            nodes {
-              name
-            }
-            pageInfo {
-              hasNextPage
-              endCursor
-            }
-          }
-        }
-        """
-        variables = {"first": 100, "after": end_cursor}
-        data = graphql_request(query, variables)  # assumes graphql_request is defined elsewhere
-        if not data:
-            break
-
-        try:
-            repos_data = data["data"]["repositories"]
-            nodes = repos_data["nodes"]
-            all_repos.extend(node["name"] for node in nodes)
-
-            page_info = repos_data["pageInfo"]
-            has_next_page = page_info["hasNextPage"]
-            end_cursor = page_info["endCursor"]
-        except (KeyError, TypeError) as e:
-            print(f"Error parsing repositories: {e}", file=sys.stderr)
-            break
-
-    print(f"All repositories: {all_repos}", file=sys.stderr)
-    return all_repos
-
-def get_all_branches(repo: str) -> List[str]:
-    """
-    Fetch all branch names for a given repository from Sourcegraph.
-    Returns a list of branch name strings.
-
-    ASSUMPTION: AT MOST 1000 BRANCHES!
-    """
-    query = """
-    query GetBranches($repo: String!, $first: Int!) {
-      repository(name: $repo) {
-        branches(first: $first) {
-          nodes {
-            name
-          }
-        }
-      }
-    }
-    """
-    variables = {"repo": repo, "first": 1000}
-    data = graphql_request(query, variables)  
-    if not data:
-        return []
-
-    try:
-        repo_data = data["data"]["repository"]
-        if not repo_data:
-            return []
-        nodes = repo_data["branches"]["nodes"]
-        branches = [node["name"] for node in nodes]
-        print(f"Branches for {repo}: {branches}", file=sys.stderr)
-        return branches
-    except (KeyError, TypeError) as e:
-        print(f"Error parsing branches for {repo}: {e}", file=sys.stderr)
-        return []
-
-def get_all_commits(repo: str, branch: str) -> List[str]:
-    """
-    Fetch all commit hashes for a given repository and branch from Sourcegraph,
-    handling pagination. Returns a list of commit hash strings.
-    """
-    all_commits = []
-    has_next_page = True
-    end_cursor = None
-
-    while has_next_page:
-        query = """
-        query GetCommitHistory($repo: String!, $branch: String!, $first: Int!, $after: String) {
-          repository(name: $repo) {
-            commit(rev: $branch) {
-              ancestors(first: $first, after: $after) {
-                nodes {
-                  oid
-                }
-                pageInfo {
-                  hasNextPage
-                  endCursor
-                }
-              }
-            }
-          }
-        }
-        """
-        variables = {
-            "repo": repo,
-            "branch": branch,
-            "first": 100,
-            "after": end_cursor
-        }
-        data = graphql_request(query, variables)  # assumes graphql_request is defined elsewhere
-        if not data:
-            break
-
-        try:
-            repo_data = data.get("data", {}).get("repository")
-            if not repo_data:
-                # Repository not found or no access
-                break
-            commit_data = repo_data.get("commit")
-            if not commit_data:
-                # Branch/commit not found
-                break
-
-            ancestors = commit_data.get("ancestors", {})
-            nodes = ancestors.get("nodes", [])
-            all_commits.extend(node["oid"] for node in nodes)
-
-            page_info = ancestors.get("pageInfo", {})
-            has_next_page = page_info.get("hasNextPage", False)
-            end_cursor = page_info.get("endCursor")
-        except (KeyError, TypeError) as e:
-            print(f"Error parsing commits for {repo} at branch {branch}: {e}", file=sys.stderr)
-            break
-
-    print(f"Commits for {repo} branch {branch}: {all_commits}", file=sys.stderr)
-    return all_commits
-
-
 if __name__ == "__main__":
     print("Server starting", file=sys.stderr)
-
-    repos = get_all_repos()
-    print(f"Found {len(repos)} repositories", file=sys.stderr)
-
-    branches = get_all_branches(repos[0])
-    print(f"Found {len(branches)} branches", file=sys.stderr)
-
-    commits = get_all_commits(repos[0], branches[0])
-    print(f"Found {len(commits)} commits", file=sys.stderr)
-
     server.start_io()
