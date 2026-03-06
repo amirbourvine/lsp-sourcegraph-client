@@ -1,8 +1,11 @@
+// This file initializes the language server and defines commands for selecting repositories, branches, and commits.
+
 import { GraphQLClient } from 'graphql-request';
 import * as vscode from 'vscode';
 
 let client: GraphQLClient | null = null;
 
+// return GraphQLClient instance, creating it if it doesn't exist yet
 function getClient(): GraphQLClient {
     if (!client) {
         const config = vscode.workspace.getConfiguration('sourcegraph');
@@ -25,6 +28,7 @@ interface RepoNode {
     name: string;
 }
 
+// Command: Select Repository. Fetches repositories from Sourcegraph and allows the user to select one.
 export async function getRepositories(): Promise<string[]> {
     const allRepos: string[] = [];
     let hasNextPage = true;
@@ -67,6 +71,7 @@ interface BranchNode {
     name: string;
 }
 
+// Command: Select Branch. Fetches branches for the selected repository and allows the user to select one.
 export async function getBranches(repo: string): Promise<string[]> {
     const query = `
     query GetBranches($repo: String!, $first: Int!) {
@@ -100,6 +105,7 @@ interface CommitNode {
     oid: string;
 }
 
+// Command: Select Commit. Fetches commits for the selected repository and branch, and allows the user to select one.
 export async function getCommits(repo: string, branch: string): Promise<string[]> {
     const allCommits: string[] = [];
     let hasNextPage = true;

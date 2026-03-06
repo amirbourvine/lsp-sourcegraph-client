@@ -1,71 +1,122 @@
-# lsp-sourcegraph-client README
+````markdown
+# Sourcegraph LSP Client
 
-This is the README for your extension "lsp-sourcegraph-client". After writing up a brief description, we recommend including the following sections.
+A VSCode extension that provides precise code navigation (Go to Definition) using a Sourcegraph backend. It acts as an LSP client that communicates with a Python proxy server, which in turn queries Sourcegraph's GraphQL API.
 
 ## Features
 
-Describe specific features of your extension including screenshots of your extension in action. Image paths are relative to this README file.
+- Select repository, branch, and commit from your Sourcegraph instance via quick pick menus.
+- On "Go to Definition", the extension:
+  - If the cursor is on a definition, jumps to the first reference.
+  - If the cursor is on a reference, jumps to the definition.
+- Falls back to symbol search when precise LSIF/SCIP data is unavailable.
 
-For example if there is an image subfolder under your extension project workspace:
+## Prerequisites
 
-\!\[feature X\]\(images/feature-x.png\)
+- **Node.js** (v14+) and npm
+- **Python 3.8+** with `pip`
+- **Sourcegraph instance** (local or remote) with repositories added and (optionally) precise indexes
 
-> Tip: Many popular extensions utilize animations. This is an excellent way to show off your extension! We recommend short, focused animations that are easy to follow.
+## Setup
 
-## Requirements
+### 1. Clone the Repository
 
-If you have any requirements or dependencies, add a section describing those and how to install and configure them.
+```bash
+git clone https://github.com/amirbourvine/lsp-sourcegraph-client.git
+cd lsp-sourcegraph-client
+```
+````
 
-## Extension Settings
+### 2. Install Extension Dependencies
 
-Include if your extension adds any VS Code settings through the `contributes.configuration` extension point.
+```bash
+npm install
+```
 
-For example:
+### 3. Set Up Python Environment for the Proxy Server
 
-This extension contributes the following settings:
+The extension launches a Python language server (`server/server.py`). Install required packages:
 
-* `myExtension.enable`: Enable/disable this extension.
-* `myExtension.thing`: Set to `blah` to do something.
+```bash
+cd server
+pip install pygls requests
+cd ..
+```
 
-## Known Issues
+**Note:** The extension expects the Python interpreter available via "python" on cmd. You can change the path in `extension.ts`, in function `startServer` if needed.
 
-Calling out known issues can help limit users opening duplicate issues against your extension.
+### 4. Configure Extension Settings
 
-## Release Notes
+The extension reads configuration from VSCode settings (package.json file). Open VSCode settings (`Ctrl+,`) and add:
 
-Users appreciate release notes as you update your extension.
+```json
+{
+  "sourcegraph.url": "http://localhost:3080",
+  "sourcegraph.token": "your_personal_access_token"
+}
+```
 
-### 1.0.0
+- `sourcegraph.url`: URL of your Sourcegraph instance.
+- `sourcegraph.token`: A personal access token with repository read permissions.
 
-Initial release of ...
+### 5. Build the Extension
 
-### 1.0.1
+```bash
+npm run compile
+```
 
-Fixed issue #.
+## Running the Extension in Development
 
-### 1.1.0
+1. Open the extension folder in VSCode:
+   ```bash
+   code .
+   ```
+2. Press `F5` to launch a new Extension Development Host window.
+3. In that window, open a local folder containing a Git repository that is also present in your Sourcegraph instance.
+4. Open any Python file from that repository.
 
-Added features X, Y, and Z.
+## Selecting Repository, Branch, and Commit
 
----
+Use the following commands from the Command Palette (`Ctrl+Shift+P`):
 
-## Following extension guidelines
+- `Sourcegraph: Select Repository` – choose a repository from your Sourcegraph instance.
+- `Sourcegraph: Select Branch` – after repository selection, choose a branch.
+- `Sourcegraph: Select Commit` – after branch selection, choose a commit (or use HEAD).
 
-Ensure that you've read through the extensions guidelines and follow the best practices for creating your extension.
+## Testing Go to Definition
 
-* [Extension Guidelines](https://code.visualstudio.com/api/references/extension-guidelines)
+Place the cursor on a symbol (e.g., a function name) and press `F12` (or right‑click and select **Go to Definition**). If the symbol is defined elsewhere, the editor should jump to that location.
 
-## Working with Markdown
+- If the cursor is on a **definition**, you'll see a list of all references.
+- If the cursor is on a **reference**, you'll jump to the definition.
 
-You can author your README using Visual Studio Code. Here are some useful editor keyboard shortcuts:
+## Project Structure
 
-* Split the editor (`Cmd+\` on macOS or `Ctrl+\` on Windows and Linux).
-* Toggle preview (`Shift+Cmd+V` on macOS or `Shift+Ctrl+V` on Windows and Linux).
-* Press `Ctrl+Space` (Windows, Linux, macOS) to see a list of Markdown snippets.
+```
+lsp-sourcegraph-client/
+├── .vscode/                 # VSCode launch tasks
+├── node_modules/            # npm dependencies
+├── out/                     # Compiled JavaScript
+├── server/                  # Python language server
+│   ├── server.py            # Main LSP server
+├── src/
+│   ├── extension.ts         # Extension activation and commands
+│   └── sourcegraph.ts       # GraphQL client for repo/branch/commit fetching
+├── package.json
+├── tsconfig.json
+└── README.md
+```
 
-## For more information
+## Troubleshooting
 
-* [Visual Studio Code's Markdown Support](http://code.visualstudio.com/docs/languages/markdown)
-* [Markdown Syntax Reference](https://help.github.com/articles/markdown-basics/)
+- **Server not starting** – Check the Output panel (`Ctrl+Shift+U`) and select `Sourcegraph LSP Client`. Look for Python errors (e.g., missing `pygls`). Ensure the correct Python interpreter is used.
+- **No repositories shown** – Verify your Sourcegraph URL and token in settings. Test the API manually in a browser: `http://localhost:3080/.api/graphql`.
+- **Go to Definition does nothing** – Confirm that a repository/branch/commit is selected. Check the server logs for "No definition found". If the symbol exists but isn't indexed, the server falls back to symbol search – make sure your Sourcegraph instance has the repository indexed.
 
-**Enjoy!**
+## License
+
+MIT
+
+```
+
+```

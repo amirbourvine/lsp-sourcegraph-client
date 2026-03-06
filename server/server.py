@@ -3,7 +3,6 @@ import sys
 import json
 import requests
 import re
-from urllib.parse import urlparse
 from typing import Optional, Dict, Any, List
 from pygls.server import LanguageServer
 from lsprotocol.types import (
@@ -294,6 +293,7 @@ query SymbolSearch($defQuery: String!, $refQuery: String!) {
 """
 
 def parse_symbol_occurrence(symbol: Dict[str, Any]) -> Dict[str, Any]:
+    """Parse a symbol search result symbol occurrence into our standard format."""
     location = symbol["location"]
     resource = location["resource"]
     repo_name = resource["repository"]["name"]
@@ -308,6 +308,7 @@ def parse_symbol_occurrence(symbol: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 def parse_line_match_occurrence(file_match: Dict[str, Any], line_match: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Parse a line match from the symbol search references into a list of occurrences (one per offset/length)."""
     repo_name = file_match["file"]["repository"]["name"]
     file_path = file_match["file"]["path"]
     line = line_match["lineNumber"]
@@ -322,6 +323,7 @@ def parse_line_match_occurrence(file_match: Dict[str, Any], line_match: Dict[str
     return occurrences
 
 def parse_symbol_search_response(data: Dict[str, Any]) -> Dict[str, Any]:
+    """Parse the combined symbol search response into a definition and list of references."""
     result = {"definition": None, "references": []}
     try:
         def_results = data.get("data", {}).get("definition", {}).get("results", {}).get("results", [])
@@ -351,6 +353,7 @@ def parse_symbol_search_response(data: Dict[str, Any]) -> Dict[str, Any]:
     return result
 
 def build_symbol_search_queries(repo: str, commit: str, symbol: str):
+    """Build the definition and reference search queries for the symbol search approach."""
     repo_escaped = re.escape(repo)
     symbol_escaped = re.escape(symbol)
     def_query = f"repo:^{repo_escaped}$@{commit} ^{symbol_escaped}$ type:symbol patternType:regexp"
@@ -358,6 +361,7 @@ def build_symbol_search_queries(repo: str, commit: str, symbol: str):
     return def_query, ref_query
 
 def run_symbol_search_query(repo: str, commit: str, symbol: str) -> Dict[str, Any]:
+    """Execute the combined symbol search query for definition and references."""
     print("\n--- Running symbol search query ---", file=sys.stderr)
     def_q, ref_q = build_symbol_search_queries(repo, commit, symbol)
     variables = {"defQuery": def_q, "refQuery": ref_q}
@@ -384,6 +388,7 @@ def is_position_in_range(line: int, char: int, range_dict: dict) -> bool:
 
 @server.feature(TEXT_DOCUMENT_DEFINITION)
 def goto_definition(ls: LanguageServer, params: DefinitionParams):
+    """Handle 'textDocument/definition' requests by first trying precise LSIF query, then falling back to symbol search if needed."""
     print("\n=== Received definition request ===", file=sys.stderr)
     print(f"URI: {params.text_document.uri}", file=sys.stderr)
     print(f"Position: line={params.position.line}, char={params.position.character}", file=sys.stderr)

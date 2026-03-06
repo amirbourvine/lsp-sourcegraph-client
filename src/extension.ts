@@ -1,3 +1,5 @@
+// This file is the main entry point for the VS Code extension. It registers commands for selecting a repository, branch, and commit, and starts a language server that provides code intelligence based on the selected Sourcegraph context.
+
 import * as vscode from 'vscode';
 import { LanguageClient, LanguageClientOptions, ServerOptions } from 'vscode-languageclient/node';
 import * as path from 'path';
@@ -5,6 +7,7 @@ import { getRepositories, getBranches, getCommits } from './sourcegraph';
 
 let client: LanguageClient;
 
+// This method is called when the extension is activated. It registers commands for selecting repository, branch, and commit, and starts the language server.
 export async function activate(context: vscode.ExtensionContext) {
     // Command: Select Repository
     const selectRepoCmd = vscode.commands.registerCommand('sourcegraph.selectRepo', async () => {
@@ -58,6 +61,7 @@ export async function activate(context: vscode.ExtensionContext) {
     startServer(context);
 }
 
+// This function starts the language server with the current context (selected repo, branch, commit, and Sourcegraph settings).
 function startServer(context: vscode.ExtensionContext) {
     const serverModule = context.asAbsolutePath(path.join('server', 'server.py'));
     const pythonPath = 'python'; // or full path to python executable; could be configurable
@@ -93,6 +97,7 @@ function startServer(context: vscode.ExtensionContext) {
     client.start();
 }
 
+// This function restarts the language server, which is necessary when the user changes the selected repository, branch, or commit to ensure the server has the latest context.
 function restartServer(context: vscode.ExtensionContext) {
     if (client) {
         client.stop().then(() => {
@@ -103,6 +108,7 @@ function restartServer(context: vscode.ExtensionContext) {
     }
 }
 
+// This method is called when the extension is deactivated. It stops the language server if it is running.
 export function deactivate(): Thenable<void> | undefined {
     if (!client) {
         return undefined;
