@@ -370,6 +370,18 @@ def run_symbol_search_query(repo: str, commit: str, symbol: str) -> Dict[str, An
     return parsed
 
 # ----------------------------------------------------------------------
+def is_position_in_range(line: int, char: int, range_dict: dict) -> bool:
+    """Check if given line/character is inside the range."""
+    start = range_dict["start"]
+    end = range_dict["end"]
+    if line < start["line"] or line > end["line"]:
+        return False
+    if line == start["line"] and char < start["character"]:
+        return False
+    if line == end["line"] and char > end["character"]:
+        return False
+    return True
+
 @server.feature(TEXT_DOCUMENT_DEFINITION)
 def goto_definition(ls: LanguageServer, params: DefinitionParams):
     print("\n=== Received definition request ===", file=sys.stderr)
@@ -406,27 +418,50 @@ def goto_definition(ls: LanguageServer, params: DefinitionParams):
         # Fallback to symbol search
         result = run_symbol_search_query(repo, commit, symbol)
 
+    # ... after getting result (precise or symbol search)
     definition = result.get("definition")
+    references = result.get("references", [])
+
     if not definition:
         print("No definition found", file=sys.stderr)
         return None
 
-    # Build target URI from workspace root and returned file path
-    rel_path = definition["file_path"].rstrip('/\\')
-    target_file = os.path.join(workspace_root, rel_path)
-    # Remove any trailing slashes just in case
-    target_file = target_file.rstrip('/\\')
-    target_uri = pathlib.Path(target_file).as_uri()
-
-    loc = Location(
-        uri=target_uri,
-        range=Range(
-            start=Position(line=definition["start"]["line"], character=definition["start"]["character"]),
-            end=Position(line=definition["end"]["line"], character=definition["end"]["character"])
+    # Determine if we are on the definition or a reference
+    if is_position_in_range(params.position.line, params.position.character, definition):
+        # We are on the definition – return references
+        if not references:
+            print("At definition but no references found", file=sys.stderr)
+            return None
+        locs = []
+        for ref in references:
+            rel_path = ref["file_path"].rstrip('/\\')
+            target_file = os.path.join(workspace_root, rel_path)
+            target_file = target_file.rstrip('/\\')
+            target_uri = pathlib.Path(target_file).as_uri()
+            locs.append(Location(
+                uri=target_uri,
+                range=Range(
+                    start=Position(line=ref["start"]["line"], character=ref["start"]["character"]),
+                    end=Position(line=ref["end"]["line"], character=ref["end"]["character"])
+                )
+            ))
+        print(f"Returning {len(locs)} references: {locs}", file=sys.stderr)
+        return locs
+    else:
+        # We are on a reference – return the definition
+        rel_path = definition["file_path"].rstrip('/\\')
+        target_file = os.path.join(workspace_root, rel_path)
+        target_file = target_file.rstrip('/\\')
+        target_uri = pathlib.Path(target_file).as_uri()
+        loc = Location(
+            uri=target_uri,
+            range=Range(
+                start=Position(line=definition["start"]["line"], character=definition["start"]["character"]),
+                end=Position(line=definition["end"]["line"], character=definition["end"]["character"])
+            )
         )
-    )
-    print(f"Returning this location {loc}", file=sys.stderr)
-    return loc
+        print(f"Returning definition at {target_uri}:{definition['start']['line']}", file=sys.stderr)
+        return loc
 
 # ----------------------------------------------------------------------
 if __name__ == "__main__":
